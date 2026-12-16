@@ -91,7 +91,8 @@ pub struct Bools {
     next: Vec<u32>,
     /// Power-of-two bucket heads into [`Self::nodes`] (`u32::MAX` = empty).
     buckets: Vec<u32>,
-    /// Direct-mapped CUDD-style `ite(f, g, h) -> r` cache (power-of-two length).
+    /// Direct-mapped CUDD-style `ite(f, g, h) -> r` cache. Empty until a
+    /// nontrivial lookup or table growth, then a power of two.
     ite_cache: Vec<(Bool, Bool, Bool, Bool)>,
     atoms: Vec<Atom>,
     /// Reverse-postorder index of the block that defines each atom.
@@ -175,7 +176,7 @@ impl Bools {
             ],
             next: vec![u32::MAX, u32::MAX],
             buckets: vec![u32::MAX; 256],
-            ite_cache: vec![ITE_EMPTY; ITE_INIT_LEN],
+            ite_cache: Vec::new(),
             atoms: Vec::new(),
             born: Vec::new(),
             ids: Map::default(),
@@ -214,7 +215,7 @@ impl Bools {
             nodes: self.nodes.clone(),
             next: self.next.clone(),
             buckets: self.buckets.clone(),
-            ite_cache: vec![ITE_EMPTY; ITE_INIT_LEN],
+            ite_cache: Vec::new(),
             atoms: self.atoms.clone(),
             born: self.born.clone(),
             ids: self.ids.clone(),
@@ -293,8 +294,11 @@ impl Bools {
             self.next[idx] = self.buckets[b];
             self.buckets[b] = idx as u32;
         }
-        if self.ite_cache.len() < ITE_MAX_LEN && self.nodes.len() > self.ite_cache.len() / 2 {
-            let new_ite = (self.ite_cache.len() * 2).min(ITE_MAX_LEN);
+        // Preserve the eager table's growth schedule even if only atoms
+        // have been inserted so far.
+        let ite_len = self.ite_cache.len().max(ITE_INIT_LEN);
+        if ite_len < ITE_MAX_LEN && self.nodes.len() > ite_len / 2 {
+            let new_ite = (ite_len * 2).min(ITE_MAX_LEN);
             self.ite_cache.clear();
             self.ite_cache.resize(new_ite, ITE_EMPTY);
         }
@@ -348,7 +352,13 @@ impl Bools {
         if (g, h) == (Bool::TRUE, Bool::FALSE) {
             return f;
         }
-        let slot_idx = hash_ite(f, g, h) & (self.ite_cache.len() - 1);
+        // Straight-line shaders need no 32 KiB memo table. Keep the
+        // allocation across recursive calls and join-resolution retries.
+        if self.ite_cache.is_empty() {
+            self.ite_cache.resize(ITE_INIT_LEN, ITE_EMPTY);
+        }
+        let hash = hash_ite(f, g, h);
+        let slot_idx = hash & (self.ite_cache.len() - 1);
         let cached = self.ite_cache[slot_idx];
         if cached.0 == f && cached.1 == g && cached.2 == h {
             return cached.3;
@@ -359,7 +369,8 @@ impl Bools {
         let lo = self.ite(f0, g0, h0);
         let hi = self.ite(f1, g1, h1);
         let r = self.mk(v, lo, hi);
-        let idx = hash_ite(f, g, h) & (self.ite_cache.len() - 1);
+        // Recursion or mk may have grown the cache since the lookup.
+        let idx = hash & (self.ite_cache.len() - 1);
         self.ite_cache[idx] = (f, g, h, r);
         r
     }
@@ -1863,6 +1874,86 @@ fn check_reducible(p: &Program, order: &[usize], index: &[usize]) -> Result<(), 
             what: "irreducible control flow",
         }),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod ite_tests {
+    use super::{Atom, Bool, Bools, ITE_INIT_LEN};
+
+    #[test]
+    fn trivial_lane_masks_skip_the_memo_allocation() {
+        let mut b = Bools::new();
+        let x = b.atom(Atom::Constant(1), 0);
+        assert_eq!(b.and(x, Bool::TRUE), x);
+        assert_eq!(b.or(Bool::FALSE, x), x);
+        assert_eq!(b.ite(x, x, x), x);
+        assert_eq!(b.ite_cache.capacity(), 0);
+        let nx = b.not(x);
+        assert_eq!(b.ite_cache.len(), ITE_INIT_LEN);
+        assert_eq!(b.not(nx), x);
+        let mut copy = b.same_nodes();
+        assert_eq!(copy.ite_cache.capacity(), 0);
+        assert_eq!(copy.not(x), nx);
+        b.clear();
+        assert_eq!(b.ite_cache.len(), ITE_INIT_LEN);
+        let y = b.atom(Atom::Constant(2), 0);
+        let z = b.atom(Atom::Constant(3), 0);
+        // The old memo slot for !x would now incorrectly return z.
+        assert_ne!(b.not(y), z);
+    }
+
+    #[test]
+    fn cache_growth_before_and_during_first_lookup_agree() {
+        for count in [ITE_INIT_LEN / 2 - 1, ITE_INIT_LEN / 2] {
+            let mut b = Bools::new();
+            let mut last = Bool::FALSE;
+            for n in 1..=count {
+                last = b.atom(Atom::Constant(n as u64), 0);
+            }
+            let neg = b.not(last);
+            assert_eq!(b.ite_cache.len(), ITE_INIT_LEN * 2);
+            assert_eq!(b.not(last), neg);
+            assert_eq!(b.not(neg), last);
+            assert!(!b.overflow);
+        }
+    }
+
+    // cargo test -p larp-shader --release bench_ite_init -- --ignored --nocapture
+    #[test]
+    #[ignore = "synthetic timing comparison, run in release mode"]
+    fn bench_ite_init() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        for branches in [0, 32] {
+            let mut samples = [[0u128; 9]; 2];
+            for round in 0..9 {
+                for eager in [round % 2, 1 - round % 2] {
+                    let start = Instant::now();
+                    for _ in 0..10_000 {
+                        let mut b = Bools::new();
+                        if eager == 1 {
+                            b.ite_cache = vec![super::ITE_EMPTY; ITE_INIT_LEN];
+                        }
+                        let mut x = b.atom(Atom::Constant(1), 0);
+                        for n in 0..branches {
+                            let y = b.atom(Atom::Constant(n + 2), 0);
+                            x = b.and(x, y);
+                        }
+                        black_box((b, x));
+                    }
+                    samples[eager][round] = start.elapsed().as_nanos() / 10_000;
+                }
+            }
+            for row in &mut samples {
+                row.sort_unstable();
+            }
+            eprintln!(
+                "{branches} ANDs, median ns/table, eager {}, lazy {}",
+                samples[1][4], samples[0][4]
+            );
+        }
     }
 }
 
