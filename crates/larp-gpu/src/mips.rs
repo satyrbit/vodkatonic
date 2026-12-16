@@ -2455,6 +2455,9 @@ struct Store {
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+    /// Unmet heap reserve at the last look. A burst of releases can span
+    /// several calls to trim within one frame, even after the cache emptied.
+    reserve_shortfall: u64,
 }
 
 #[test]
@@ -2574,6 +2577,7 @@ impl Store {
             return;
         }
         self.looked = Some(frame);
+        self.reserve_shortfall = 0;
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
         let Some(f) = crate::cardmem::figures() else {
@@ -2584,21 +2588,23 @@ impl Store {
         };
         self.limit = kept_limit(f.target(), kept_cap());
         self.trim_to_limit(frame);
-        let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
             return;
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-        let mut free = heaps.saturating_sub(taken) + going;
-        while free < asked {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
-            free += bytes;
-        }
+        self.trim_to_reserve(frame, asked, heaps.saturating_sub(taken));
+    }
+
+    fn trim_to_reserve(&mut self, frame: u64, asked: u64, free: u64) {
+        // Count already-retiring pieces once, then credit each subsequent
+        // eviction at drop_named. No extra DXGI or allocator query per keep.
+        self.reserve_shortfall = self.going.iter().fold(asked.saturating_sub(free), |left, g| left.saturating_sub(g.2));
+        self.trim_to_limit(frame);
     }
 
     fn trim_to_limit(&mut self, frame: u64) {
-        while self.limit == 0 || self.kept_bytes > self.limit {
+        while self.reserve_shortfall != 0 || self.limit == 0 || self.kept_bytes > self.limit {
             if self.drop_oldest(frame).is_none() {
                 break;
             }
@@ -2638,6 +2644,7 @@ impl Store {
     fn drop_named(&mut self, frame: u64, name: Name) -> Option<u64> {
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+        self.reserve_shortfall = self.reserve_shortfall.saturating_sub(s.bytes);
         self.note_drop(crate::host::started(), frame, s.bytes);
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
@@ -4320,6 +4327,36 @@ mod row_tests {
 mod kept_limit_tests {
     use super::{AtomicU64, CompactionMode, Mips, Relaxed, RwLock, compaction_mode, compaction_pressure, kept_limit, try_trim};
     use crate::cardmem::{Figures, compaction_threshold_for};
+
+    #[test]
+    fn late_releases_pay_only_the_outstanding_heap_reserve() {
+        use super::{Hosted, Name, Store, Stored};
+        let frame = crate::frame::current();
+        let mut store = Store { looked: Some(frame), limit: 512 << 20, ..Default::default() };
+        let mib = 1 << 20;
+        let insert = |store: &mut Store, index: u32| {
+            let name = Name { path: 0, index, first: 0 };
+            let since = u64::from(index);
+            let hosted = Hosted::for_compaction_test(1);
+            let bytes = 16 * mib;
+            store.by_name.insert(name, Stored { hosted, key: [0; 14], users: 0, since, bytes, hashes: None });
+            store.kept.insert(since, name);
+            store.kept_bytes += bytes;
+        };
+        store.note_drop(1, frame, 8 * mib);
+        insert(&mut store, 1);
+        store.trim_to_reserve(frame, 64 * mib, 12 * mib);
+        assert_eq!(store.reserve_shortfall, 28 * mib);
+        assert!(store.kept.is_empty());
+        for index in 2..=4 {
+            insert(&mut store, index);
+            store.trim_to_limit(frame);
+        }
+        assert_eq!(store.reserve_shortfall, 0);
+        assert_eq!(store.kept_bytes, 16 * mib);
+        assert_eq!(store.kept.keys().copied().collect::<Vec<_>>(), [4]);
+        assert_eq!(store.going.iter().map(|g| g.2).sum::<u64>(), 56 * mib);
+    }
 
     #[test]
     fn contended_trim_leaves_the_frame_available_for_a_split_submission() {

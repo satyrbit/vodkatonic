@@ -527,20 +527,44 @@ pub(crate) fn on_disk(name: &str) -> bool {
     std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
 }
 
+/// Keep the original backing allocation alive for the synchronous driver
+/// call. Only blobs shared with the writer need reference counting.
+enum CachedBlob {
+    Queued(Arc<[u8]>),
+    ValidatedFile(Vec<u8>),
+}
+
+impl CachedBlob {
+    fn payload(&self) -> &[u8] {
+        match self {
+            Self::Queued(blob) => blob,
+            Self::ValidatedFile(bytes) => &bytes[HEADER..],
+        }
+    }
+}
+
 /// What [`read`] found for a pipeline.
 enum Found {
     /// The host's blob.
-    Blob(Arc<[u8]>),
+    Blob(CachedBlob),
     /// No entry.
     Absent,
     /// An entry that is short, of another tag or whose hash does not match.
     Damaged,
 }
 
+fn from_file(bytes: Vec<u8>) -> Found {
+    if validated_payload(&bytes).is_some() {
+        Found::Blob(CachedBlob::ValidatedFile(bytes))
+    } else {
+        Found::Damaged
+    }
+}
+
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(name: &str) -> Found {
     if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
-        return Found::Blob(blob.clone());
+        return Found::Blob(CachedBlob::Queued(blob.clone()));
     }
     let Some(dir) = entries() else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
@@ -549,8 +573,7 @@ fn read(name: &str) -> Found {
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
-        Ok(bytes) => validated_payload(&bytes)
-            .map_or(Found::Damaged, |payload| Found::Blob(Arc::from(payload))),
+        Ok(bytes) => from_file(bytes),
     };
     COUNTS.read.add(began.elapsed());
     found
@@ -733,11 +756,12 @@ pub(super) fn pipeline(
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
     let (found, replace) = match read(name) {
-        Found::Blob(blob) => {
+        Found::Blob(storage) => {
+            let blob = storage.payload();
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
-                create(Attempt { name, cached: Some(&blob) })
+                create(Attempt { name, cached: Some(blob) })
             };
             match made {
                 Ok(pso) => {
@@ -1328,6 +1352,76 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_pipeline_borrows_the_validated_file_or_queued_payload() {
+        let payload = vec![0x42; 128 * 1024];
+        let mut bytes = header(&payload).to_vec();
+        bytes.extend_from_slice(&payload);
+        let pointer = bytes[HEADER..].as_ptr();
+        let Found::Blob(file) = from_file(bytes) else { panic!("valid cache entry rejected") };
+        assert_eq!(file.payload().as_ptr(), pointer);
+        assert_eq!(file.payload(), payload.as_slice());
+
+        let shared = Arc::<[u8]>::from(payload);
+        let queued = CachedBlob::Queued(shared.clone());
+        assert_eq!(queued.payload().as_ptr(), shared.as_ptr());
+        assert_eq!(queued.payload(), file.payload());
+    }
+
+    #[test]
+    fn cached_pipeline_rejects_bad_files_before_exposing_the_payload() {
+        let mut bytes = header(b"abc").to_vec();
+        bytes.extend_from_slice(b"abc");
+        for len in 0..bytes.len() {
+            assert!(matches!(from_file(bytes[..len].to_vec()), Found::Damaged));
+        }
+        for offset in [0, 8, 16, HEADER] {
+            let mut bad = bytes.clone();
+            bad[offset] ^= 1;
+            assert!(matches!(from_file(bad), Found::Damaged));
+        }
+        bytes.push(0);
+        assert!(matches!(from_file(bytes), Found::Damaged));
+    }
+
+    // cargo test --release -p larp-gpu --lib bench_cached_pipeline -- --ignored --nocapture
+    #[test]
+    #[ignore = "synthetic cache-hit comparison, excludes disk and driver time"]
+    fn bench_cached_pipeline() {
+        use std::hint::black_box;
+        for kib in [16, 128, 1024] {
+            let payload = vec![0x42; kib * 1024];
+            let mut entry = header(&payload).to_vec();
+            entry.extend_from_slice(&payload);
+            let iterations = 16 * 1024 / kib;
+            let mut samples = [[0u128; 9]; 2];
+            for round in 0..9 {
+                for copy in [round % 2, 1 - round % 2] {
+                    let start = Instant::now();
+                    for _ in 0..iterations {
+                        // Both paths start with a newly allocated file buffer.
+                        let bytes = black_box(&entry).clone();
+                        if copy == 1 {
+                            let blob = Arc::<[u8]>::from(validated_payload(&bytes).unwrap());
+                            black_box(blob.as_ref());
+                        } else {
+                            let Found::Blob(blob) = from_file(bytes) else { unreachable!() };
+                            black_box(blob.payload());
+                        }
+                    }
+                    samples[copy][round] = start.elapsed().as_nanos() / iterations as u128;
+                }
+            }
+            for row in &mut samples {
+                row.sort_unstable();
+            }
+            eprintln!(
+                "{kib} KiB, median ns/entry, copied {}, borrowed {}",
+                samples[1][4], samples[0][4]
+            );
+        }
+    }
 
     #[test]
     fn cache_summary_reads_cumulative_counters_without_resetting() {

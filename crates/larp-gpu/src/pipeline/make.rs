@@ -1577,7 +1577,9 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         bump(p);
         until_made(p, left);
     }
-    let waited = started.elapsed().min(left);
+    let elapsed = started.elapsed();
+    crate::host::note_hitch_us(crate::host::HITCH_PSO_WAIT, elapsed.as_micros() as u64);
+    let waited = elapsed.min(left);
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
         if spent.frame == frame {
@@ -1610,10 +1612,18 @@ static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Waits until `p` is made or `left` has passed.
 fn until_made(p: &Pending, left: Duration) {
-    if p.made.get().is_some() {
+    until_made_with(p, left, boost_pipeline_owner);
+}
+
+fn until_made_with(p: &Pending, left: Duration, boost: impl FnOnce(&Pending)) {
+    if left.is_zero() || p.made.get().is_some() {
         return;
     }
     let started = Instant::now();
+    // A background preload can already own this pipeline at below-normal
+    // priority. Donate as in wait_for_worker, outside DONE and within the
+    // time budget. The epoch check prevents boosting a subsequent job.
+    boost(p);
     let _waiter = DoneWaiter::enter();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -2464,7 +2474,9 @@ fn wait(p: &Pending, frame: u64) {
     } else {
         until_made(p, left);
     }
-    let waited = started.elapsed().min(left);
+    let elapsed = started.elapsed();
+    crate::host::note_hitch_us(crate::host::HITCH_PSO_WAIT, elapsed.as_micros() as u64);
+    let waited = elapsed.min(left);
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
         // A frame that began meanwhile has its own budget.
@@ -3885,6 +3897,18 @@ mod tests {
     }
 
     const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn budget_wait_donates_only_for_unfinished_work_with_time_left() {
+        let p = Pending::new(Vec::new(), None);
+        until_made_with(&p, Duration::ZERO, |_| panic!("empty budget"));
+        until_made_with(&p, Duration::from_millis(10), |pending| {
+            // Completion during donation must be visible before sleeping.
+            assert!(pending.made.set(None).is_ok());
+        });
+        assert!(p.made.get().is_some());
+        until_made_with(&p, Duration::from_millis(10), |_| panic!("already published"));
+    }
 
     #[test]
     fn requested_jobs_run_normal_and_only_the_matching_owner_inherits_priority() {
