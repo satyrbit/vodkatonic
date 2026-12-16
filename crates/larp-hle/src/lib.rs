@@ -103,8 +103,12 @@ impl HleResolver {
 
 impl ImportResolver for HleResolver {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
-        // Ordinal imports look up `#n`.
-        if let Some(address) = registry::lookup(dll, &symbol.to_string()) {
+        // Borrow named imports directly. Only ordinals need formatting as `#n`.
+        let address = match symbol {
+            ImportSymbol::Name { name, .. } => registry::lookup(dll, name),
+            ImportSymbol::Ordinal(_) => registry::lookup(dll, &symbol.to_string()),
+        };
+        if let Some(address) = address {
             return Resolution::Found {
                 address,
                 provenance: Provenance::Hle,

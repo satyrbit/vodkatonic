@@ -37,22 +37,27 @@ impl Scratch {
     }
 
     fn take(slot: Slot, len: usize) -> Result<Self, TryReserveError> {
-        let mut bytes = if (1..=RETAIN_CAP).contains(&len) {
+        let (mut bytes, slot) = if (1..=RETAIN_CAP).contains(&len) {
             IDLE.with_borrow_mut(|idle| {
-                let index = slot as usize;
-                if len + idle[1 - index].capacity() <= RETAIN_CAP {
-                    std::mem::take(&mut idle[index])
-                } else if matches!(slot, Slot::Read) && idle[Slot::Intermediate as usize].len() >= len {
-                    // A previous two-stage decode may occupy the entire allowance.
-                    // Let ordinary reads reuse that idle allocation. A live decode
-                    // always owns its bytes and cannot be displaced here.
-                    std::mem::take(&mut idle[Slot::Intermediate as usize])
+                let other = match slot {
+                    Slot::Read => Slot::Intermediate,
+                    Slot::Intermediate => Slot::Read,
+                };
+                let owner = if len + idle[other as usize].capacity() <= RETAIN_CAP {
+                    slot
+                } else if idle[other as usize].len() >= len {
+                    // A large idle buffer can crowd out the other stage. A memory
+                    // decode needs no file read, just as a plain read needs no
+                    // decoder. Borrow the idle vector and return it to its own
+                    // slot so the smaller warm allocation survives as well.
+                    other
                 } else {
-                    Vec::new()
-                }
+                    return (Vec::new(), slot);
+                };
+                (std::mem::take(&mut idle[owner as usize]), owner)
             })
         } else {
-            Vec::new()
+            (Vec::new(), slot)
         };
         if bytes.len() < len {
             bytes.try_reserve_exact(len - bytes.len())?;
@@ -131,6 +136,56 @@ mod tests {
             assert_eq!(source.len(), 1 << 20);
         }
         IDLE.with_borrow(|idle| assert_eq!(idle.iter().map(Vec::capacity).sum::<usize>(), RETAIN_CAP));
+    }
+
+    #[test]
+    fn alternating_memory_decodes_and_reads_reuse_the_large_read_buffer() {
+        let source = Scratch::read(RETAIN_CAP - 4096).unwrap();
+        let large = source.as_ptr();
+        drop(source);
+        let packed = Scratch::intermediate(4096).unwrap();
+        let small = packed.as_ptr();
+        drop(packed);
+
+        for _ in 0..3 {
+            let mut decode = Scratch::intermediate(1 << 20).unwrap();
+            assert_eq!(decode.as_ptr(), large);
+            decode.fill(0x5a);
+            decode.truncate(512);
+            let mut other = Scratch::intermediate(4096).unwrap();
+            assert_eq!(other.as_ptr(), small);
+            other.fill(0xaa);
+            assert_eq!(&*decode, &[0x5a; 512]);
+            drop((decode, other));
+            assert_eq!(Scratch::read(8192).unwrap().as_ptr(), large);
+        }
+        IDLE.with_borrow(|idle| {
+            assert_eq!(idle.iter().map(Vec::capacity).sum::<usize>(), RETAIN_CAP)
+        });
+    }
+
+    #[test]
+    #[ignore = "run in release mode with --ignored --nocapture"]
+    fn benchmark_alternating_scratch() {
+        let source = Scratch::read(RETAIN_CAP - 4096).unwrap();
+        let large = source.as_ptr();
+        drop(source);
+        drop(Scratch::intermediate(4096).unwrap());
+        let mut reused = 0;
+        let start = std::time::Instant::now();
+        for i in 0..512 {
+            let mut data = Scratch::intermediate(1 << 20).unwrap();
+            if large == data.as_ptr() {
+                reused += 1;
+            }
+            data.fill(i as u8);
+            std::hint::black_box(&*data);
+            drop(data);
+            let mut read = Scratch::read(8192).unwrap();
+            read.fill((i + 1) as u8);
+            std::hint::black_box(&*read);
+        }
+        eprintln!("512 scratch pairs in {:?}, {reused} reuses", start.elapsed());
     }
 
     #[test]
